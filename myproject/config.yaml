@@ -4,35 +4,30 @@ router:
   redis_url: "redis://127.0.0.1:6379/0"
   cache_ttl_seconds: 3600
 
-# [토큰 설계 3단계] 질문 의도(Intent)별 초기 토큰 기준값 및 피드백 학습 설정
-token_policy:
-  safety_buffer_ratio: 1.25          # 문장이 중간에 끊기지 않도록 25% 여유 버퍼 부여
-  unsatisfied_boost_ratio: 1.30      # 불만족(너무 짧음/부족함) 피드백 시 목표 토큰 30% 증량
-  ema_alpha: 0.30                    # 만족 피드백 시 실제 사용 토큰 수를 30% 가중치로 정량화(수렴)
+# RouteLLM (arXiv:2406.18665) + Latency & Token Optimization 하이퍼파라미터
+routellm_params:
+  gamma: 10.0                  # 논문 식 (9)~(10)의 지수 가중치 밑수 (gamma = 10)
+  cost_threshold_alpha: 0.50   # 논문 식 (2)의 기본 승률 임계값 alpha
+  lambda_latency: 0.035        # 실시간 예상 대기 시간(초) 페널티 가중치
+  lambda_cost: 0.15            # 예상 토큰 비용 페널티 가중치
+  semantic_cache_threshold: 0.94  # 코사인 유사도 0.94 이상이면 시맨틱 캐시 즉시 히트
+  route_affinity_threshold: 0.80  # 코사인 유사도 0.80 이상인 유사 질문은 동일 티어 통로 유지
+  safety_buffer_ratio: 1.25    # 문장 완결성을 위한 하드 토큰 제한 버퍼 (+25%)
   min_tokens: 64
   max_tokens: 2048
-  categories:
-    short_qa:
-      initial_target_tokens: 120
-      style_guide: "핵심만 1~3문장 이내로 간결하고 완결성 있게 답변하세요."
-    explanation:
-      initial_target_tokens: 350
-      style_guide: "핵심 개념과 이유를 3~6문장 내외로 명확하고 완결된 구조로 설명하세요."
-    code_reasoning:
-      initial_target_tokens: 900
-      style_guide: "코드와 핵심 설명이 중간에 끊기지 않도록 완결성 있게 작성하세요."
 
-# 보유 노드 등록 (자동 스캔 및 복합 티어 산출 대상)
 nodes:
   - name: "RaspberryPi-Node"
     provider: "ollama"
     base_url: "http://127.0.0.1:11434"
     cost_per_1m_tokens: 0.0
+    initial_tps: 14.0          # 초기 기준 초당 토큰 생성 속도 (실행 중 실측값으로 자동 갱신됨)
 
   - name: "LGGram-Node"
     provider: "ollama"
     base_url: "http://192.168.137.1:11434"
     cost_per_1m_tokens: 0.0
+    initial_tps: 22.0
 
 model_registry_defaults:
   "gpt-4o-mini": {"params_b": 8.0, "cost_per_1m": 0.15}
