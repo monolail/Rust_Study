@@ -20,3 +20,4 @@ Cargo.lock
 *.exe
 *.out
 *.app
+.env

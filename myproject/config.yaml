@@ -3,36 +3,50 @@ router:
   port: 8000
   redis_url: "redis://127.0.0.1:6379/0"
   cache_ttl_seconds: 3600
+  openai_base_url: "https://api.openai.com/v1"
+  embedding_model: "text-embedding-3-small"
 
-# RouteLLM (arXiv:2406.18665) + Latency & Token Optimization 하이퍼파라미터
+# RouteLLM (arXiv:2406.18665) + Latency & Token Co-Optimization 하이퍼파라미터
 routellm_params:
-  gamma: 10.0                  # 논문 식 (9)~(10)의 지수 가중치 밑수 (gamma = 10)
-  cost_threshold_alpha: 0.50   # 논문 식 (2)의 기본 승률 임계값 alpha
-  lambda_latency: 0.035        # 실시간 예상 대기 시간(초) 페널티 가중치
-  lambda_cost: 0.15            # 예상 토큰 비용 페널티 가중치
-  semantic_cache_threshold: 0.94  # 코사인 유사도 0.94 이상이면 시맨틱 캐시 즉시 히트
-  route_affinity_threshold: 0.80  # 코사인 유사도 0.80 이상인 유사 질문은 동일 티어 통로 유지
-  safety_buffer_ratio: 1.25    # 문장 완결성을 위한 하드 토큰 제한 버퍼 (+25%)
+  gamma: 15.0
+  top_k_neighbors: 4
+  lambda_latency: 0.020
+  lambda_cost: 0.060
+  safety_buffer_ratio: 1.25
   min_tokens: 64
   max_tokens: 2048
 
-nodes:
-  - name: "RaspberryPi-Node"
+# 3단 다중 모델 구성: 라즈베리파이 로컬 모델 1개 + 서비스 종료 없는 최신 OpenAI GPT-6 모델 2개
+models:
+  - name: "RPi5-Local-Light"
     provider: "ollama"
     base_url: "http://127.0.0.1:11434"
-    cost_per_1m_tokens: 0.0
-    initial_tps: 14.0          # 초기 기준 초당 토큰 생성 속도 (실행 중 실측값으로 자동 갱신됨)
+    model: "qwen2.5:0.5b"
+    fallback_models: ["qwen2.5:0.5b"]
+    params_b: 0.5
+    cost_per_1m_tokens: 0.00
+    initial_tps: 14.0
+    tier_min_p_win: 0.00
+    tier_max_p_win: 0.30
 
-  - name: "LGGram-Node"
-    provider: "ollama"
-    base_url: "http://192.168.137.1:11434"
-    cost_per_1m_tokens: 0.0
-    initial_tps: 22.0
+  - name: "OpenAI-Medium-Luna"
+    provider: "openai"
+    base_url: "https://api.openai.com/v1"
+    model: "gpt-6-luna"
+    fallback_models: ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.4-mini", "gpt-4.1-mini"]
+    params_b: 12.0
+    cost_per_1m_tokens: 0.25
+    initial_tps: 75.0
+    tier_min_p_win: 0.30
+    tier_max_p_win: 0.65
 
-model_registry_defaults:
-  "gpt-4o-mini": {"params_b": 8.0, "cost_per_1m": 0.15}
-  "gemini-flash-lite": {"params_b": 4.0, "cost_per_1m": 0.075}
-  "gemini-flash": {"params_b": 15.0, "cost_per_1m": 0.30}
-  "gpt-4o": {"params_b": 200.0, "cost_per_1m": 5.00}
-  "gemini-pro": {"params_b": 200.0, "cost_per_1m": 3.50}
-
+  - name: "OpenAI-Strong-Sol"
+    provider: "openai"
+    base_url: "https://api.openai.com/v1"
+    model: "gpt-6.2-sol"
+    fallback_models: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.4", "gpt-4.1"]
+    params_b: 250.0
+    cost_per_1m_tokens: 4.50
+    initial_tps: 42.0
+    tier_min_p_win: 0.65
+    tier_max_p_win: 1.00

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import math
+import os
 import re
 import time
 import uuid
@@ -17,38 +18,53 @@ from pydantic import BaseModel, Field
 with open("config.yaml", "r", encoding="utf-8") as f:
     CONFIG = yaml.safe_load(f)
 
+
+def load_dotenv_file(filepath: str = ".env"):
+    """외부 패키지 없이 .env 파일에서 OPENAI_API_KEY 등 환경변수를 안전하게 로드"""
+    if os.path.exists(filepath):
+        with open(filepath, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+load_dotenv_file()
+
 redis_client = redis.from_url(CONFIG["router"]["redis_url"], decode_responses=True)
 AUTO_TIERS: List[dict] = []
 EMBED_DIM = 256
 
-# 초기 선호도 데이터셋 D_pref 시드 (질문 텍스트, strong 모델 승리 확률 라벨 l_s_w in [0,1], 이상적 목표 토큰 수)
-# 유저가 /v1/feedback (또는 /ui 배너)에서 좋아요/싫어요를 누를 때마다 D_pref에 새로운 데이터로 실시간 추가됨!
+# RouteLLM 선호도 기준 데이터셋 D_pref (쉬운 단답 / 중간 개념 설명 / 고난도 코딩·아키텍처 3단계 분포)
 INITIAL_PREFERENCE_SEED = [
+    # Tier 1 영역 (0.00 ~ 0.30: 단순 인사, 단답, 짧은 일상 대화)
     {"q": "안녕 반가워 오늘 기분 어때", "label_win_s": 0.05, "ideal_tokens": 80},
-    {"q": " 고마워 잘 알겠어 네 아니오로 대답해줘", "label_win_s": 0.05, "ideal_tokens": 64},
-    {"q": "오늘 날짜와 시간을 간단한 인사말과 함께 알려줘", "label_win_s": 0.10, "ideal_tokens": 90},
-    {"q": "다음 문장을 한국어로 짧게 한 줄로 번역해줘", "label_win_s": 0.20, "ideal_tokens": 110},
-    {"q": "클라우드 컴퓨팅이 무엇이고 어떤 장단점이 있는지 설명해줘", "label_win_s": 0.65, "ideal_tokens": 320},
-    {"q": "인공지능과 머신러닝 딥러닝의 차이점을 비교해서 요약해줘", "label_win_s": 0.68, "ideal_tokens": 350},
-    {"q": "TCP와 UDP 프로토콜의 동작 원리와 차이를 예를 들어 자세히 알려줘", "label_win_s": 0.72, "ideal_tokens": 420},
-    {"q": "파이썬 비동기 서버에서 데드락이 발생하는 원인을 분석하고 해결 코드를 작성해줘", "label_win_s": 0.96, "ideal_tokens": 850},
-    {"q": "분산 시스템에서 로드밸런싱과 캐시 일관성을 유지하는 아키텍처를 설계하고 구현해줘", "label_win_s": 0.98, "ideal_tokens": 950},
-    {"q": "다음 알고리즘의 시간 복잡도를 증명하고 메모리 사용량을 최적화하도록 리팩토링해줘", "label_win_s": 0.97, "ideal_tokens": 900},
+    {"q": "고마워 잘 알겠어 네 아니오로 짧게 대답해줘", "label_win_s": 0.05, "ideal_tokens": 64},
+    {"q": "오늘 날짜와 요일을 간단히 인사말과 함께 알려줘", "label_win_s": 0.10, "ideal_tokens": 90},
+    {"q": "대한민국의 수도가 어디인지 한 문장으로 말해줘", "label_win_s": 0.12, "ideal_tokens": 80},
+    {"q": "1더하기 1은 무엇인지 숫자만 답해줘", "label_win_s": 0.05, "ideal_tokens": 64},
+    # Tier 2 영역 (0.30 ~ 0.65: 일반 개념 설명, 요약, 번역, 비교 질의응답)
+    {"q": "클라우드 컴퓨팅이 무엇이고 온프레미스와 어떤 차이가 있는지 설명해줘", "label_win_s": 0.45, "ideal_tokens": 350},
+    {"q": "인공지능과 머신러닝 딥러닝의 개념과 차이점을 요약해서 알려줘", "label_win_s": 0.48, "ideal_tokens": 360},
+    {"q": "TCP와 UDP 프로토콜의 특징과 장단점을 비교해서 설명해줘", "label_win_s": 0.52, "ideal_tokens": 400},
+    {"q": "다음 영어 기사를 자연스러운 한국어로 번역하고 핵심을 3줄로 요약해줘", "label_win_s": 0.42, "ideal_tokens": 320},
+    {"q": "REST API와 GraphQL의 차이점과 각각 언제 사용하면 좋은지 알려줘", "label_win_s": 0.55, "ideal_tokens": 420},
+    # Tier 3 영역 (0.65 ~ 1.00: 고난도 코딩, 버그/데드락 분석, 시스템 아키텍처 설계, 알고리즘 증명)
+    {"q": "파이썬 비동기 서버에서 데드락이 발생하는 원인을 분석하고 리팩토링 코드를 구현해줘", "label_win_s": 0.92, "ideal_tokens": 900},
+    {"q": "분산 시스템에서 멀티 티어 LLM 라우팅과 캐시 일관성을 보장하는 백엔드 아키텍처를 설계해줘", "label_win_s": 0.95, "ideal_tokens": 1000},
+    {"q": "다익스트라 최단 경로 알고리즘을 러스트와 파이썬 코드로 각각 구현하고 시간 복잡도를 증명해줘", "label_win_s": 0.96, "ideal_tokens": 950},
+    {"q": "쿠버네티스 환경에서 무중단 배포와 오토스케일링 파이프라인 코드를 작성하고 병목 지점을 분석해줘", "label_win_s": 0.90, "ideal_tokens": 880},
+    {"q": "멀티스레드 환경에서 레이스 컨디션을 방지하는 락프리 큐 자료구조 코드를 작성하고 최적화해줘", "label_win_s": 0.97, "ideal_tokens": 1024},
 ]
 
 
 # =====================================================================
-# 1. 로컬 초고속 임베딩 & 코사인 유사도 (외부 OpenAI API 호출 지연 0ms)
+# 1. 임베딩 벡터 추출 (OpenAI text-embedding-3-small 우선 + 로컬 백업)
 # =====================================================================
-def embed_query_vector(text: str) -> List[float]:
-    """
-    하드코딩 키워드 매칭 없이 텍스트의 문자/어절 N-gram 분포와 구조적 엔트로피를
-    256차원 L2 정규화 단위 벡터(Unit Vector)로 투영
-    """
+def local_fallback_embedding(text: str) -> List[float]:
     cleaned = re.sub(r"\s+", " ", text.strip().lower())
     vec = [0.0] * EMBED_DIM
-
-    # 1) 문자 2-gram, 3-gram 및 어절 토큰 해싱 투영 (Signed Random Projection)
     tokens = cleaned.split(" ")
     features = list(tokens)
     for i in range(len(cleaned) - 1):
@@ -62,71 +78,88 @@ def embed_query_vector(text: str) -> List[float]:
         sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
         vec[idx] += sign
 
-    # 2) 마지막 4개 차원에 텍스트의 연속적인 통계/정보 엔트로피 특징 주입
     length = max(len(cleaned), 1)
-    char_freqs = {}
-    for ch in cleaned:
-        char_freqs[ch] = char_freqs.get(ch, 0) + 1
-    shannon_entropy = -sum((c / length) * math.log2(c / length) for c in char_freqs.values())
-
     vec[EMBED_DIM - 4] = math.log1p(length) * 2.0
-    vec[EMBED_DIM - 3] = shannon_entropy * 1.5
     vec[EMBED_DIM - 2] = math.log1p(len(tokens)) * 1.5
-    vec[EMBED_DIM - 1] = (sum(1 for c in cleaned if not c.isalnum() and not c.isspace()) / length) * 5.0
-
-    # L2 정규화 (||epsilon||_2 = 1.0)
     norm = math.sqrt(sum(v * v for v in vec)) or 1.0
     return [round(v / norm, 6) for v in vec]
 
 
+async def get_query_embedding(text: str) -> List[float]:
+    """
+    RouteLLM 논문(Section 5)과 동일하게 OpenAI의 text-embedding-3-small을 호출하여
+    문장의 실제 시맨틱 임베딩 벡터를 추출하고 Redis에 캐싱합니다.
+    """
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    emb_cache_key = "emb_v2:" + hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+    cached = await redis_client.get(emb_cache_key)
+    if cached:
+        return json.loads(cached)
+
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if api_key and not api_key.startswith("sk-여기에"):
+        try:
+            base_url = CONFIG["router"].get("openai_base_url", "https://api.openai.com/v1")
+            emb_model = CONFIG["router"].get("embedding_model", "text-embedding-3-small")
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(
+                    f"{base_url}/embeddings",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={"model": emb_model, "input": cleaned, "dimensions": EMBED_DIM},
+                )
+                resp.raise_for_status()
+                vec = resp.json()["data"][0]["embedding"]
+                await redis_client.setex(emb_cache_key, 86400 * 7, json.dumps(vec))
+                return vec
+        except Exception as e:
+            print(f"[WARN] OpenAI 임베딩 호출 실패 (로컬 폴백 사용): {e}")
+
+    return local_fallback_embedding(cleaned)
+
+
 def cosine_similarity(v1: List[float], v2: List[float]) -> float:
-    """두 L2 정규화 벡터 간의 코사인 유사도: (v1 . v2) / (||v1|| ||v2||)"""
-    return sum(a * b for a, b in zip(v1, v2))
+    if len(v1) != len(v2):
+        return 0.0
+    dot = sum(a * b for a, b in zip(v1, v2))
+    n1 = math.sqrt(sum(a * a for a in v1)) or 1.0
+    n2 = math.sqrt(sum(b * b for b in v2)) or 1.0
+    return dot / (n1 * n2)
 
 
 # =====================================================================
-# 2. RouteLLM 공식 (arXiv:2406.18665 Section 4.2 Eq. 9~12)
-#    + 목표 토큰 수 동시 정량화
+# 2. RouteLLM 공식 (Eq. 9~12) + Top-K 이웃 기반 승률 및 목표 토큰 수 산출
 # =====================================================================
 async def load_preference_dataset() -> List[dict]:
-    """Redis에 저장된 선호도 데이터셋 D_pref 로드 (없으면 초기 시드로 초기화)"""
-    raw_list = await redis_client.lrange("routellm:d_pref", 0, -1)
+    raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
     if not raw_list:
         for item in INITIAL_PREFERENCE_SEED:
-            vec = embed_query_vector(item["q"])
+            vec = await get_query_embedding(item["q"])
             record = {
                 "q": item["q"],
                 "vec": vec,
                 "label_win_s": item["label_win_s"],
                 "ideal_tokens": item["ideal_tokens"],
-                "max_self_sim": 1.0,
             }
-            await redis_client.rpush("routellm:d_pref", json.dumps(record, ensure_ascii=False))
-        raw_list = await redis_client.lrange("routellm:d_pref", 0, -1)
+            await redis_client.rpush("routellm:d_pref_v2", json.dumps(record, ensure_ascii=False))
+        raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
     return [json.loads(r) for r in raw_list]
 
 
 def routellm_sw_ranking_and_token_predict(q_vec: List[float], d_pref: List[dict]) -> dict:
-    """
-    [RouteLLM 논문 식 (9) & (10) 구현 + Top-K 샤프닝을 통한 티어 경계 명확화]
-    - 모든 샘플을 다 섞으면 점수가 0.5 근처로 모호해지므로,
-      코사인 유사도가 가장 높은 Top-K(K=3) 이웃 샘플만 추출하고 지수 가중치(gamma=20)를 적용하여
-      쉬운 질문(0.05~0.20)과 어려운 질문(0.70~0.98)의 점수 차이를 명확하게 양극화합니다!
-    """
     start_t = time.perf_counter()
     params = CONFIG["routellm_params"]
-    gamma = 20.0
+    gamma = float(params.get("gamma", 15.0))
+    k = int(params.get("top_k_neighbors", 4))
 
     scored_samples = []
     for sample in d_pref:
         sim = cosine_similarity(q_vec, sample["vec"])
         scored_samples.append((sim, sample))
 
-    # 유사도 내림차순 정렬 후 상위 K=3개 최근접 이웃만 사용 (경계 흔들림 방지)
     scored_samples.sort(key=lambda x: x[0], reverse=True)
-    top_k = scored_samples[:3]
+    top_k = scored_samples[:k]
 
-    best_sim, nearest_sample = top_k[0] if top_k else (-1.0, None)
+    best_sim, nearest_sample = top_k[0] if top_k else (0.0, None)
     max_s = max(best_sim, 1e-6)
 
     weighted_win_s_sum = 0.0
@@ -135,13 +168,10 @@ def routellm_sw_ranking_and_token_predict(q_vec: List[float], d_pref: List[dict]
 
     for sim, sample in top_k:
         scaled_sim = max(-1.0, min(1.0, sim / max_s))
-        omega = math.pow(gamma, 1.0 + scaled_sim * 3.0)
+        omega = math.pow(gamma, 1.0 + scaled_sim * 2.5)
 
-        label_win_s = float(sample["label_win_s"])
-        ideal_tokens = float(sample["ideal_tokens"])
-
-        weighted_win_s_sum += omega * label_win_s
-        weighted_token_sum += omega * ideal_tokens
+        weighted_win_s_sum += omega * float(sample["label_win_s"])
+        weighted_token_sum += omega * float(sample["ideal_tokens"])
         weight_total += omega
 
     p_win_strong = (weighted_win_s_sum / weight_total) if weight_total > 0 else 0.5
@@ -162,142 +192,93 @@ def routellm_sw_ranking_and_token_predict(q_vec: List[float], d_pref: List[dict]
     }
 
 
-def routellm_matrix_factorization_win_prob(model_capability: float, q_vec: List[float], sw_p_win_s: float) -> float:
-    """
-    [RouteLLM 논문 식 (11) & (12) 다중 모델 확장]
-    - 식 (12): delta(M, q) = w_2^T (v_m * (W_1^T v_q + b))
-    - 각 모델 m의 잠재 능력치 벡터 v_m과 쿼리 임베딩 특징의 쌍선형 점수 delta(M_m, q)를 계산하여
-      모델 m이 해당 쿼리를 성공적으로 처리할 확률 P(win_m | q) = sigma(delta(M_m, q) - delta(M_req, q)) 산출
-    """
-    # 쿼리가 요구하는 잠재 난이도 수준을 SW Ranking의 승률 P(win_s | q)와 임베딩 엔트로피 투영으로 결합
-    proj_q = 0.75 * sw_p_win_s + 0.25 * abs(q_vec[EMBED_DIM - 4])
-    # 시그모이드 함수 sigma(k * (model_capability - required_difficulty))
-    margin = (model_capability - proj_q) * 6.0
-    prob = 1.0 / (1.0 + math.exp(-margin))
-    return round(prob, 4)
+def routellm_matrix_factorization_win_prob(model_capability: float, sw_p_win_s: float) -> float:
+    margin = (model_capability - sw_p_win_s) * 6.0
+    return round(1.0 / (1.0 + math.exp(-margin)), 4)
 
 
 # =====================================================================
-# 3. 노드 자동 스캔 및 실시간 지연 시간(Latency) + 토큰 비용 기반 다중 모델 선택
+# 3. 3단 모델 풀(라즈베리파이 1개 + OpenAI 2개) 자동 검증 및 티어 구축
 # =====================================================================
-def parse_param_size_to_billions(param_str: str, fallback_bytes: int = 0) -> float:
-    if param_str:
-        m = re.match(r"([\d\.]+)\s*([BMK])", param_str.strip(), re.IGNORECASE)
-        if m:
-            val, unit = float(m.group(1)), m.group(2).upper()
-            if unit == "B":
-                return val
-            elif unit == "M":
-                return val / 1000.0
-            elif unit == "K":
-                return val / 1_000_000.0
-    if fallback_bytes > 0:
-        return round((fallback_bytes / (1024 ** 3)) * 1.5, 2)
-    return 1.0
-
-
 async def discover_and_build_tiers():
+    """
+    config.yaml의 모델 목록을 읽고, OpenAI API의 경우 현재 계정에서 활성화된(서비스 종료되지 않은)
+    모델 ID를 확인하여 3단 티어(Tier 1: RPi 0.5B -> Tier 2: OpenAI 경량 -> Tier 3: OpenAI 고성능)를 구축합니다.
+    """
     global AUTO_TIERS
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    available_openai_models = set()
+
+    if api_key and not api_key.startswith("sk-여기에"):
+        try:
+            base_url = CONFIG["router"].get("openai_base_url", "https://api.openai.com/v1")
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(
+                    f"{base_url}/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                if resp.status_code == 200:
+                    for item in resp.json().get("data", []):
+                        available_openai_models.add(item["id"])
+        except Exception as e:
+            print(f"[WARN] OpenAI 활성 모델 목록 조회 실패: {e}")
+
     discovered = []
-    registry = CONFIG.get("model_registry_defaults", {})
+    models_cfg = CONFIG.get("models", [])
+    for m_cfg in models_cfg:
+        provider = m_cfg["provider"]
+        chosen_model = m_cfg["model"]
 
-    async with httpx.AsyncClient(timeout=3.0) as client:
-        for node in CONFIG.get("nodes", []):
-            base_url = node["base_url"]
-            node_name = node["name"]
-            base_cost = float(node.get("cost_per_1m_tokens", 0.0))
-            init_tps = float(node.get("initial_tps", 15.0))
+        # OpenAI 모델인 경우 fallback_models 리스트 중 현재 계정에 살아있는 최신 모델을 자동 선택!
+        if provider == "openai" and available_openai_models:
+            for cand in m_cfg.get("fallback_models", [chosen_model]):
+                if cand in available_openai_models:
+                    chosen_model = cand
+                    break
 
-            try:
-                resp = await client.get(f"{base_url}/api/tags")
-                data = resp.json()
-                for m in data.get("models", []):
-                    model_name = m["name"]
-                    details = m.get("details", {})
-                    param_str = details.get("parameter_size", "")
-                    size_bytes = m.get("size", 0)
-
-                    if model_name in registry:
-                        params_b = registry[model_name]["params_b"]
-                        cost = registry[model_name]["cost_per_1m"]
-                    else:
-                        params_b = parse_param_size_to_billions(param_str, size_bytes)
-                        cost = base_cost
-
-                    discovered.append({
-                        "node_name": node_name,
-                        "base_url": base_url,
-                        "model": model_name,
-                        "parameter_size_b": params_b,
-                        "cost_per_1m_tokens": cost,
-                        "initial_tps": init_tps,
-                    })
-            except Exception as e:
-                print(f"[WARN] 노드 스캔 실패 ({node_name} - {base_url}): {e}")
+        discovered.append({
+            "node_name": m_cfg["name"],
+            "provider": provider,
+            "base_url": m_cfg["base_url"],
+            "model": chosen_model,
+            "parameter_size_b": float(m_cfg["params_b"]),
+            "cost_per_1m_tokens": float(m_cfg["cost_per_1m_tokens"]),
+            "initial_tps": float(m_cfg["initial_tps"]),
+            "tier_min_p_win": float(m_cfg["tier_min_p_win"]),
+            "tier_max_p_win": float(m_cfg["tier_max_p_win"]),
+        })
 
     discovered.sort(key=lambda x: (x["parameter_size_b"], x["cost_per_1m_tokens"]))
+    min_log = math.log1p(discovered[0]["parameter_size_b"]) if discovered else 0.0
+    max_log = math.log1p(discovered[-1]["parameter_size_b"]) if discovered else 1.0
+    span = max(max_log - min_log, 1e-5)
 
-    # 모델들의 파라미터 크기(로그 스케일)를 기반으로 명확한 티어별 담당 난이도 구역(tier_zone_max)을 자동 설정!
-    if discovered:
-        total_params = sum(d["parameter_size_b"] for d in discovered) or 1.0
-        min_log = math.log1p(discovered[0]["parameter_size_b"])
-        max_log = math.log1p(discovered[-1]["parameter_size_b"])
-        span = max(max_log - min_log, 1e-5)
-
-        for idx, item in enumerate(discovered):
-            item["tier_id"] = f"tier_{idx + 1}"
-            if len(discovered) == 1:
-                item["capability_score"] = 0.85
-                item["tier_min_p_win"] = 0.0
-                item["tier_max_p_win"] = 1.0
-            else:
-                norm_p = (math.log1p(item["parameter_size_b"]) - min_log) / span
-                item["capability_score"] = round(0.20 + norm_p * 0.75, 4)
-                # 모델 파라미터 비율에 비례하여 티어 경계선을 비대칭 할당 (예: 0.5B는 0.0~0.35, 3B는 0.35~1.0)
-                prev_cut = discovered[idx - 1]["tier_max_p_win"] if idx > 0 else 0.0
-                if idx < len(discovered) - 1:
-                    # 작은 모델(0.5B)은 0.35 이하의 확실히 가벼운 질문만 담당하도록 명확한 격차 부여
-                    ratio = item["parameter_size_b"] / total_params
-                    cut = round(min(max(prev_cut + max(ratio, 0.25), 0.30), 0.85), 2)
-                    item["tier_min_p_win"] = prev_cut
-                    item["tier_max_p_win"] = cut
-                else:
-                    item["tier_min_p_win"] = prev_cut
-                    item["tier_max_p_win"] = 1.00
-
-            tps_key = f"node_tps:{item['tier_id']}"
-            if not await redis_client.exists(tps_key):
-                await redis_client.set(tps_key, item["initial_tps"])
+    for idx, item in enumerate(discovered):
+        item["tier_id"] = f"tier_{idx + 1}"
+        norm_p = (math.log1p(item["parameter_size_b"]) - min_log) / span
+        item["capability_score"] = round(0.25 + norm_p * 0.70, 4)
+        tps_key = f"node_tps:{item['tier_id']}"
+        if not await redis_client.exists(tps_key):
+            await redis_client.set(tps_key, item["initial_tps"])
 
     AUTO_TIERS = discovered
-    print(f"=== [RouteLLM Auto-Tiering 완료] 총 {len(AUTO_TIERS)}개 모델 발견 ===")
+    print(f"=== [3-Tier 모델 풀 구축 완료] 총 {len(AUTO_TIERS)}개 모델 활성화 ===")
+    for t in AUTO_TIERS:
+        print(f" -> {t['tier_id']} [{t['provider']}] {t['model']} "
+              f"(Zone: {t['tier_min_p_win']:.2f}~{t['tier_max_p_win']:.2f}, Cost: ${t['cost_per_1m_tokens']}/1M)")
 
 
 async def select_optimal_model_routellm_latency(
-    q_vec: List[float],
     sw_result: dict,
     target_tokens: int,
-) -> tuple[dict, List[dict], bool]:
-    """
-    [핵심 라우팅 결정 함수]
-    1) RouteLLM 식 (2): P(win_s | q) >= alpha 여부를 판단하되,
-    2) 각 모델 m의 예상 품질 승률 P(win_m | q) (식 11~12),
-       실시간 큐 대기 토큰(Q_m) 및 실측 속도(TPS_m) 기반 예상 완료 시간 Latency_m(q) = (Q_m + L_hat(q)) / TPS_m,
-       그리고 토큰 비용 Cost_m(q)를 통합한 효용 점수 U(m, q)를 계산하여 최적 모델을 선정!
-    """
-    if len(AUTO_TIERS) <= 1:
+) -> tuple[dict, List[dict]]:
+    if not AUTO_TIERS:
         await discover_and_build_tiers()
 
     params = CONFIG["routellm_params"]
-    alpha = float(params["cost_threshold_alpha"])
     lambda_lat = float(params["lambda_latency"])
     lambda_cost = float(params["lambda_cost"])
     p_win_s = sw_result["p_win_strong"]
-
-    # 시맨틱 통로 고정(Route Affinity): 과거 매우 유사한 질문(유사도 >= 0.80)이 갔던 통로가 있는지 확인
-    affinity_tier_id = None
-    if sw_result["max_similarity"] >= params["route_affinity_threshold"]:
-        affinity_tier_id = "tier_1" if p_win_s < alpha else AUTO_TIERS[-1]["tier_id"]
 
     evaluations = []
     for t in AUTO_TIERS:
@@ -306,28 +287,17 @@ async def select_optimal_model_routellm_latency(
         measured_tps = float(await redis_client.get(f"node_tps:{tier_id}") or t["initial_tps"])
         measured_tps = max(measured_tps, 1.0)
 
-        # 1) 이 모델 m이 질문 q에서 높은 품질을 낼 확률 P(win_m | q)
-        p_win_m = routellm_matrix_factorization_win_prob(t["capability_score"], q_vec, p_win_s)
-
-        # 2) 실시간 예상 총 지연 시간(초): (대기열에 쌓인 토큰 수 + 현재 질문 목표 토큰 수) / 노드의 초당 토큰 처리 속도(TPS)
+        p_win_m = routellm_matrix_factorization_win_prob(t["capability_score"], p_win_s)
         est_latency_sec = round((queued_tokens + target_tokens) / measured_tps, 2)
-
-        # 3) 예상 토큰 비용
         est_cost = (t["cost_per_1m_tokens"] * target_tokens) / 1000.0
 
-        # [핵심 수정: 티어 간 명확한 자격 격리 (Hard Qualification Gate)]
-        # 질문의 요구 승률 p_win_s가 해당 모델의 티어 담당 상한선(tier_max_p_win)보다 높으면
-        # 그 모델은 '자격 미달(Qualified=False)'로 처리하여, 아무리 속도가 빨라도 절대 역전 선택되지 않게 차단!
-        tier_max = t.get("tier_max_p_win", 1.0)
-        tier_min = t.get("tier_min_p_win", 0.0)
+        tier_min = t["tier_min_p_win"]
+        tier_max = t["tier_max_p_win"]
         is_qualified = (p_win_s <= tier_max)
 
         if not is_qualified:
-            # 자격 미달인 하위 티어 모델은 효용 점수를 -100점으로 떨어뜨려 절대 선택되지 않도록 격리
             utility_score = round(-100.0 + p_win_m - (lambda_lat * est_latency_sec), 4)
         else:
-            # 자격을 충족한 모델들 중에서는 현재 질문의 p_win_s 구간(tier_min <= p_win_s <= tier_max)에
-            # 정확히 매칭되는 티어에 기본 보너스(+1.0)를 부여하고, 동급 후보들끼리만 대기시간/비용으로 경쟁!
             zone_match_bonus = 1.0 if (tier_min <= p_win_s <= tier_max) else 0.2
             utility_score = round(
                 zone_match_bonus + p_win_m - (lambda_lat * est_latency_sec) - (lambda_cost * est_cost),
@@ -337,6 +307,7 @@ async def select_optimal_model_routellm_latency(
         evaluations.append({
             "tier_info": t,
             "tier_id": tier_id,
+            "provider": t["provider"],
             "model": t["model"],
             "node_name": t["node_name"],
             "qualified": is_qualified,
@@ -348,22 +319,63 @@ async def select_optimal_model_routellm_latency(
             "utility_score": utility_score,
         })
 
-    # 효용 점수 U(m, q)가 가장 높은 최적의 모델 선택!
     evaluations.sort(key=lambda x: x["utility_score"], reverse=True)
-    chosen = evaluations[0]["tier_info"]
-    affinity_applied = (affinity_tier_id == chosen["tier_id"])
-    return chosen, evaluations, affinity_applied
+    return evaluations[0]["tier_info"], evaluations
+
+
+async def invoke_model_backend(tier_info: dict, messages: List[dict], max_tokens: int) -> tuple[str, int, int]:
+    """
+    provider가 'ollama'(라즈베리파이 로컬)인지 'openai'(클라우드 GPT)인지에 따라
+    알맞은 프로토콜로 호출하여 (답변 텍스트, 입력 토큰 수, 출력 토큰 수)를 반환합니다.
+    """
+    provider = tier_info["provider"]
+    base_url = tier_info["base_url"]
+    model_name = tier_info["model"]
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        if provider == "openai":
+            api_key = os.getenv("OPENAI_API_KEY", "").strip()
+            if not api_key or api_key.startswith("sk-여기에"):
+                raise RuntimeError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
+
+            payload = {
+                "model": model_name,
+                "messages": messages,
+                "max_completion_tokens": max_tokens,
+            }
+            resp = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"]
+            usage = data.get("usage", {})
+            return content, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        else:
+            ollama_payload = {
+                "model": model_name,
+                "messages": messages,
+                "stream": False,
+                "options": {"num_predict": max_tokens},
+            }
+            resp = await client.post(f"{base_url}/api/chat", json=ollama_payload)
+            resp.raise_for_status()
+            data = resp.json()
+            content = data.get("message", {}).get("content", "")
+            return content, data.get("prompt_eval_count", 0), data.get("eval_count", 0)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await load_preference_dataset()
     await discover_and_build_tiers()
+    await load_preference_dataset()
     yield
 
 
 app = FastAPI(
-    title="HeteroLLM Router v0.4 (RouteLLM Eq.9-12 + Latency & Token Co-Optimization)",
+    title="HeteroLLM Router v0.5 (1 RPi Local + 2 OpenAI Cloud Multi-Tier Engine)",
     lifespan=lifespan,
 )
 
@@ -376,23 +388,14 @@ class Message(BaseModel):
 class ChatRequest(BaseModel):
     model: Optional[str] = "auto"
     messages: List[Message]
-    max_tokens: Optional[int] = Field(
-        default=None,
-        description="유저가 직접 지정하는 최대 토큰 수 (미지정 시 RouteLLM 유사도 가중치로 정량화된 목표 토큰 자동 적용)"
-    )
-    token_mode: Literal["auto", "concise", "balanced", "detailed"] = Field(
-        default="auto",
-        description="auto(유사도 정량화 값), concise(0.7배), balanced(1.0배), detailed(1.5배)"
-    )
+    max_tokens: Optional[int] = Field(default=None)
+    token_mode: Literal["auto", "concise", "balanced", "detailed"] = Field(default="auto")
 
 
 class FeedbackRequest(BaseModel):
-    request_id: str = Field(..., description="/v1/chat/completions 응답의 router_meta.request_id 값")
-    satisfied: bool = Field(..., description="배너 클릭: True(좋아요), False(싫어요)")
-    reason: Optional[str] = Field(
-        default="",
-        description="(선택 사항) 비워두어도 되며, '너무 짧음', '너무 김' 등 한 줄 이유를 적을 수 있습니다."
-    )
+    request_id: str
+    satisfied: bool
+    reason: Optional[str] = Field(default="")
 
 
 @app.get("/v1/models/tiers")
@@ -410,32 +413,14 @@ async def get_auto_tiers():
 
 @app.post("/v1/models/refresh")
 async def refresh_tiers():
+    await redis_client.delete("routellm:d_pref_v2")
     await discover_and_build_tiers()
+    await load_preference_dataset()
     return {"status": "refreshed", "total_tiers": len(AUTO_TIERS), "tiers": AUTO_TIERS}
-
-
-@app.get("/v1/routellm/preferences")
-async def get_preference_dataset_stats():
-    """현재 RouteLLM 수식(식 9~10)에 사용 중인 선호도 데이터셋 D_pref 목록 및 정량화 토큰 분포 조회"""
-    d_pref = await load_preference_dataset()
-    summary = [
-        {
-            "query": item["q"],
-            "label_win_strong_prob": item["label_win_s"],
-            "quantified_ideal_tokens": item["ideal_tokens"],
-        }
-        for item in d_pref
-    ]
-    return {"total_preference_samples": len(summary), "d_pref_samples": summary}
 
 
 @app.post("/v1/feedback")
 async def submit_feedback(fb: FeedbackRequest):
-    """
-    [RouteLLM D_pref 실시간 온라인 업데이트 & 토큰 수 정량화]
-    유저가 [좋아요 / 싫어요] 배너를 클릭하면 하드코딩 없이 해당 질문의 임베딩 벡터와
-    승패 라벨(l_{s,w}), 그리고 보정된 목표 토큰 수를 D_pref 데이터셋에 즉시 반영합니다!
-    """
     req_raw = await redis_client.get(f"req_log:{fb.request_id}")
     if not req_raw:
         raise HTTPException(status_code=404, detail="해당 request_id 기록을 찾을 수 없습니다.")
@@ -453,39 +438,37 @@ async def submit_feedback(fb: FeedbackRequest):
     reason_text = (fb.reason or "").strip().lower()
 
     if fb.satisfied:
-        # [좋아요] 현재 배정된 모델과 실제 생성된 토큰 길이가 이상적이었음을 D_pref에 기록!
-        new_label_win_s = 0.10 if routed_tier == "tier_1" else max(prev_p_win_s, 0.80)
-        new_ideal_tokens = max(params["min_tokens"], min(int(used_tokens * 1.15), params["max_tokens"]))
+        tier_default_labels = {"tier_1": 0.12, "tier_2": 0.48, "tier_3": 0.90}
+        new_label_win_s = tier_default_labels.get(routed_tier, prev_p_win_s)
+        new_ideal_tokens = max(params["min_tokens"], min(int(max(used_tokens, 64) * 1.15), params["max_tokens"]))
         action_msg = (
-            f"[좋아요 -> D_pref 선호도 학습 완료] '{routed_tier}' 모델 승리 라벨({new_label_win_s}) 및 "
-            f"정량화 토큰({prev_target} -> {new_ideal_tokens})이 RouteLLM 데이터셋에 반영되었습니다."
+            f"[좋아요 -> D_pref 반영] '{routed_tier}' 모델 유지(win_s={new_label_win_s}) 및 "
+            f"목표 토큰 정량화({prev_target} -> {new_ideal_tokens})"
         )
     else:
-        # [싫어요] 기존 캐시 즉시 폐기 후 D_pref의 승률 라벨(l_{s,w})과 이상적 토큰 수를 보정!
         await redis_client.delete(cache_key)
-
         is_too_long = any(k in reason_text for k in ["길어", "긴", "장황", "요약", "줄여", "long"])
         if is_too_long:
             new_ideal_tokens = max(int(prev_target * 0.55), params["min_tokens"])
             new_label_win_s = prev_p_win_s
-            action_msg = f"[싫어요(길이 과다) -> D_pref 업데이트] 목표 토큰 대폭 감량({prev_target} -> {new_ideal_tokens})"
+            action_msg = f"[싫어요(길이 과다)] 캐시 삭제 + 목표 토큰 감량({prev_target} -> {new_ideal_tokens})"
         else:
-            # 기본 싫어요 클릭 또는 짧음/품질 불만족: 강한 모델 승리 라벨(win_s = 0.95) 부여 + 목표 토큰 +40% 확장!
+            # 현재 티어보다 한 단계 높은 티어의 난이도 점수로 즉시 승격! (Tier 1 -> Tier 2 -> Tier 3)
+            escalate_map = {"tier_1": 0.50, "tier_2": 0.92, "tier_3": 0.98}
+            new_label_win_s = escalate_map.get(routed_tier, 0.92)
             new_ideal_tokens = min(int(prev_target * 1.40), params["max_tokens"])
-            new_label_win_s = 0.95
             action_msg = (
-                f"[싫어요 -> D_pref 업데이트] 기존 캐시 삭제 + 강한 모델 승리 라벨(win_s=0.95) 등록 + "
+                f"[싫어요 -> 상위 티어 승격] 캐시 삭제 + 난이도 라벨 상향({prev_p_win_s} -> {new_label_win_s}) + "
                 f"목표 토큰 +40% 증량({prev_target} -> {new_ideal_tokens})"
             )
 
-    # D_pref 데이터셋에 해당 질문 벡터와 새로운 선호도 라벨(l_{s,w}, ideal_tokens)을 추가/갱신
     d_pref = await load_preference_dataset()
     updated = False
     for idx, item in enumerate(d_pref):
         if cosine_similarity(q_vec, item["vec"]) >= 0.92:
             item["label_win_s"] = new_label_win_s
             item["ideal_tokens"] = new_ideal_tokens
-            await redis_client.lset("routellm:d_pref", idx, json.dumps(item, ensure_ascii=False))
+            await redis_client.lset("routellm:d_pref_v2", idx, json.dumps(item, ensure_ascii=False))
             updated = True
             break
 
@@ -495,9 +478,8 @@ async def submit_feedback(fb: FeedbackRequest):
             "vec": q_vec,
             "label_win_s": new_label_win_s,
             "ideal_tokens": new_ideal_tokens,
-            "max_self_sim": 1.0,
         }
-        await redis_client.rpush("routellm:d_pref", json.dumps(new_record, ensure_ascii=False))
+        await redis_client.rpush("routellm:d_pref_v2", json.dumps(new_record, ensure_ascii=False))
 
     return {
         "status": "d_pref_updated",
@@ -515,13 +497,10 @@ async def chat_completions(req: ChatRequest):
     user_prompt = req.messages[-1].content.strip()
     params = CONFIG["routellm_params"]
 
-    # [Step 1] 쿼리 임베딩 벡터 e_q 추출 (0.5ms)
-    q_vec = embed_query_vector(user_prompt)
     normalized = re.sub(r"\s+", " ", user_prompt.lower())
     prompt_hash = hashlib.sha256(normalized.encode()).hexdigest()
     cache_key = f"cache:{prompt_hash}:{req.token_mode}"
 
-    # [Step 2] 캐시 확인
     cached_resp = await redis_client.get(cache_key)
     if cached_resp:
         data = json.loads(cached_resp)
@@ -529,12 +508,14 @@ async def chat_completions(req: ChatRequest):
         data["router_meta"]["total_latency_ms"] = round((time.perf_counter() - total_start) * 1000, 2)
         return data
 
-    # [Step 3] RouteLLM 식 (9)~(10) SW Bradley-Terry 승률 P(win_s | q) 및 목표 토큰 수 L_hat(q) 산출
+    # [Step 1] 쿼리 임베딩 벡터 추출 (OpenAI text-embedding-3-small + Redis 캐시)
+    q_vec = await get_query_embedding(user_prompt)
+
+    # [Step 2] RouteLLM 식 (9)~(10)으로 승률 P(win_s | q) 및 목표 토큰 수 L_hat(q) 산출
     d_pref = await load_preference_dataset()
     sw_res = routellm_sw_ranking_and_token_predict(q_vec, d_pref)
     p_win_s = sw_res["p_win_strong"]
 
-    # 유저 모드 또는 직접 지정에 따른 목표 토큰 수 및 완결성 하드 제한 계산
     if req.max_tokens is not None and req.max_tokens > 0:
         target_tokens = req.max_tokens
         hard_limit_tokens = req.max_tokens
@@ -544,53 +525,35 @@ async def chat_completions(req: ChatRequest):
         target_tokens = max(params["min_tokens"], min(target_tokens, params["max_tokens"]))
         hard_limit_tokens = min(int(target_tokens * params["safety_buffer_ratio"]), params["max_tokens"])
 
-    # [Step 4] RouteLLM 승률 + 실시간 큐 대기 시간(Latency) + 비용 통합 수식으로 최적 모델 선택
-    chosen_tier, all_evals, affinity_applied = await select_optimal_model_routellm_latency(
-        q_vec, sw_res, target_tokens
-    )
+    # [Step 3] 3단 티어(라즈베리파이 1개 + OpenAI 2개) 중 최적 모델 선정
+    chosen_tier, all_evals = await select_optimal_model_routellm_latency(sw_res, target_tokens)
     tier_id = chosen_tier["tier_id"]
 
-    # 문장이 중간에 끊기지 않고 target_tokens 내외에서 완결되도록 길이 가이드 주입
+    # [Step 4] 할루시네이션을 유발하던 시스템 프롬프트 주입 없이 깔끔하게 원본 메시지 그대로 전달!
     outbound_messages = [m.model_dump() for m in req.messages]
-    guide = f"[답변 가이드: 약 {target_tokens}토큰 내외로 문장이 중간에 끊기지 않게 핵심을 완결성 있게 작성하세요.]"
-    if outbound_messages and outbound_messages[0]["role"] == "system":
-        outbound_messages[0]["content"] += f"\n{guide}"
-    else:
-        outbound_messages.insert(0, {"role": "system", "content": guide})
 
-    # [Step 5] 실시간 대기열 토큰 수(Q_m) 증가 -> 추론 -> 실측 TPS(초당 토큰 속도) 갱신
     await redis_client.incrbyfloat(f"queue_tokens:{tier_id}", float(target_tokens))
     fallback_used = False
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            ollama_payload = {
-                "model": chosen_tier["model"],
-                "messages": outbound_messages,
-                "stream": False,
-                "options": {"num_predict": hard_limit_tokens},
-            }
-            infer_start = time.perf_counter()
-            try:
-                resp = await client.post(f"{chosen_tier['base_url']}/api/chat", json=ollama_payload)
-                resp.raise_for_status()
-                ollama_data = resp.json()
-            except Exception:
-                fallback_used = True
-                chosen_tier = AUTO_TIERS[0]
-                ollama_payload["model"] = chosen_tier["model"]
-                resp = await client.post(f"{chosen_tier['base_url']}/api/chat", json=ollama_payload)
-                ollama_data = resp.json()
-            infer_sec = max(time.perf_counter() - infer_start, 0.01)
-            infer_ms = round(infer_sec * 1000, 2)
+        infer_start = time.perf_counter()
+        try:
+            content, prompt_tokens, completion_tokens = await invoke_model_backend(
+                chosen_tier, outbound_messages, hard_limit_tokens
+            )
+        except Exception as e:
+            print(f"[WARN] {chosen_tier['model']} 호출 실패 -> Tier 1 로컬 폴백 실행: {e}")
+            fallback_used = True
+            chosen_tier = AUTO_TIERS[0]
+            content, prompt_tokens, completion_tokens = await invoke_model_backend(
+                chosen_tier, outbound_messages, hard_limit_tokens
+            )
+        infer_sec = max(time.perf_counter() - infer_start, 0.01)
+        infer_ms = round(infer_sec * 1000, 2)
     finally:
         await redis_client.incrbyfloat(f"queue_tokens:{tier_id}", -float(target_tokens))
         if float(await redis_client.get(f"queue_tokens:{tier_id}") or 0) < 0:
             await redis_client.set(f"queue_tokens:{tier_id}", 0)
 
-    completion_tokens = ollama_data.get("eval_count", 0)
-    prompt_tokens = ollama_data.get("prompt_eval_count", 0)
-
-    # 실측 TPS (초당 생성 토큰 수)를 이동평균(EMA)으로 Redis에 실시간 업데이트! (다음 요청의 지연시간 예측 정밀화)
     if completion_tokens > 5 and not fallback_used:
         instant_tps = completion_tokens / infer_sec
         old_tps = float(await redis_client.get(f"node_tps:{tier_id}") or chosen_tier["initial_tps"])
@@ -606,7 +569,7 @@ async def chat_completions(req: ChatRequest):
         "model": chosen_tier["model"],
         "choices": [{
             "index": 0,
-            "message": ollama_data.get("message", {"role": "assistant", "content": ""}),
+            "message": {"role": "assistant", "content": content},
             "finish_reason": "stop",
         }],
         "usage": {
@@ -618,22 +581,22 @@ async def chat_completions(req: ChatRequest):
             "request_id": request_id,
             "cache_hit": False,
             "routellm_p_win_strong": p_win_s,
-            "routellm_bt_logit_diff": sw_res["bt_logit_diff"],
-            "cost_threshold_alpha": params["cost_threshold_alpha"],
             "nearest_d_pref_similarity": sw_res["max_similarity"],
             "nearest_d_pref_query": sw_res["nearest_reference_query"],
-            "route_affinity_pinned": affinity_applied,
             "routing_calc_overhead_ms": sw_res["calc_overhead_ms"],
             "routed_tier": chosen_tier["tier_id"],
+            "routed_provider": chosen_tier["provider"],
             "routed_node_name": chosen_tier["node_name"],
             "routed_model": chosen_tier["model"],
             "node_measured_tps": updated_tps,
             "quantified_target_tokens": target_tokens,
             "applied_hard_limit_tokens": hard_limit_tokens,
             "actual_completion_tokens": completion_tokens,
+            "fallback_triggered": fallback_used,
             "candidate_evaluations": [
                 {
                     "tier_id": ev["tier_id"],
+                    "provider": ev["provider"],
                     "model": ev["model"],
                     "tier_zone": ev["tier_zone"],
                     "qualified": ev["qualified"],
@@ -669,9 +632,9 @@ async def feedback_banner_demo_ui():
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <title>RouteLLM + Latency & Token Co-Optimizer UI</title>
+  <title>3-Tier RouteLLM (1 RPi + 2 OpenAI) UI</title>
   <style>
-    body { font-family: 'Pretendard', sans-serif; max-width: 880px; margin: 30px auto; background: #0f172a; color: #f8fafc; padding: 0 20px; }
+    body { font-family: 'Pretendard', sans-serif; max-width: 900px; margin: 30px auto; background: #0f172a; color: #f8fafc; padding: 0 20px; }
     .card { background: #1e293b; border-radius: 12px; padding: 20px; margin-bottom: 18px; border: 1px solid #334155; }
     input, textarea, button { font-size: 15px; border-radius: 8px; border: 1px solid #475569; padding: 10px 14px; }
     textarea { width: 100%; box-sizing: border-box; background: #0f172a; color: #fff; height: 70px; margin-bottom: 10px; }
@@ -687,10 +650,10 @@ async def feedback_banner_demo_ui():
   </style>
 </head>
 <body>
-  <h2>RouteLLM (Eq. 9-12) + Latency & Token Co-Optimization Engine</h2>
+  <h2>3-Tier RouteLLM Engine (RPi 0.5B + OpenAI Medium + OpenAI Strong)</h2>
   <div class="card">
     <textarea id="prompt" placeholder="질문을 입력하세요">클라우드 컴퓨팅과 온프레미스 서버의 차이점을 설명해줘</textarea>
-    <button class="btn-primary" onclick="sendChat()">질문 보내기 (RouteLLM 수식 라우팅)</button>
+    <button class="btn-primary" onclick="sendChat()">질문 보내기 (3-Tier 자동 라우팅)</button>
   </div>
 
   <div class="card" id="resultCard" style="display:none;">
@@ -700,10 +663,10 @@ async def feedback_banner_demo_ui():
     <div id="answerText" style="white-space: pre-wrap; line-height: 1.6;"></div>
 
     <div class="banner" id="feedbackBanner">
-      <div style="margin-bottom: 10px; font-weight: bold;">이 답변이 만족스러우셨나요? (클릭 시 RouteLLM 선호도 데이터셋 D_pref에 승패 라벨과 목표 토큰 수가 실시간 반영됩니다)</div>
-      <input type="text" id="reasonInput" placeholder="(선택사항) 이유 입력 — 비워두고 버튼만 눌러도 즉시 학습됩니다!" style="width: 60%; background:#1e293b; color:#fff; margin-right:8px;" />
-      <button class="btn-like" onclick="sendFeedback(true)">좋아요 (현재 모델/토큰 승인)</button>
-      <button class="btn-dislike" onclick="sendFeedback(false)">싫어요 (강한 모델 승률 및 토큰 상향)</button>
+      <div style="margin-bottom: 10px; font-weight: bold;">이 답변이 만족스러우셨나요? (클릭 시 RouteLLM D_pref에 승패 라벨과 목표 토큰 수가 실시간 반영됩니다)</div>
+      <input type="text" id="reasonInput" placeholder="(선택사항) 이유 입력 — 비워두고 버튼만 눌러도 즉시 학습됩니다!" style="width: 58%; background:#1e293b; color:#fff; margin-right:8px;" />
+      <button class="btn-like" onclick="sendFeedback(true)">좋아요 (현재 티어/토큰 승인)</button>
+      <button class="btn-dislike" onclick="sendFeedback(false)">싫어요 (상위 티어 승격 & 토큰 증량)</button>
       <div class="status-box" id="feedbackStatus"></div>
     </div>
   </div>
@@ -713,7 +676,7 @@ async def feedback_banner_demo_ui():
     async function sendChat() {
       const prompt = document.getElementById("prompt").value;
       document.getElementById("resultCard").style.display = "block";
-      document.getElementById("answerText").innerText = "RouteLLM 수식 계산 및 추론 중...";
+      document.getElementById("answerText").innerText = "RouteLLM 3-Tier 수식 계산 및 추론 중...";
       document.getElementById("feedbackBanner").style.display = "none";
       document.getElementById("feedbackStatus").innerText = "";
 
@@ -727,19 +690,19 @@ async def feedback_banner_demo_ui():
       currentReqId = m.request_id;
 
       document.getElementById("metaBadges").innerHTML = `
-        <span class="meta-tag">P(win_strong | q): <b>${m.routellm_p_win_strong}</b> (임계값 α=${m.cost_threshold_alpha})</span>
-        <span class="meta-tag">최종 선택 노드: <b>${m.routed_node_name} (${m.routed_model})</b></span>
+        <span class="meta-tag">P(win_strong | q): <b>${m.routellm_p_win_strong}</b></span>
+        <span class="meta-tag">선택 티어: <b>${m.routed_tier} [${m.routed_provider}] ${m.routed_model}</b></span>
         <span class="meta-tag">실측 속도(TPS): <b>${m.node_measured_tps} tok/s</b></span>
-        <span class="meta-tag">정량화 목표 토큰: <b>${m.quantified_target_tokens}</b> (실제 ${m.actual_completion_tokens})</span>
-        <span class="meta-tag">수식 계산 시간: <b>${m.routing_calc_overhead_ms} ms</b></span>
+        <span class="meta-tag">목표 토큰: <b>${m.quantified_target_tokens}</b> (실제 ${m.actual_completion_tokens})</span>
+        <span class="meta-tag">가장 유사한 D_pref: <b>${m.nearest_d_pref_similarity}</b></span>
       `;
 
       let rows = m.candidate_evaluations.map(ev =>
-        `<tr><td>${ev.tier_id}</td><td>${ev.model}</td><td>${ev.tier_zone}</td><td>${ev.qualified ? '통과' : '자격미달(제외)'}</td><td>${ev.p_win_m}</td><td>${ev.est_latency_sec}초</td><td><b>${ev.utility_score}</b></td></tr>`
+        `<tr><td>${ev.tier_id}</td><td>${ev.provider}</td><td>${ev.model}</td><td>${ev.tier_zone}</td><td>${ev.qualified ? '통과' : '자격미달(제외)'}</td><td>${ev.p_win_m}</td><td>${ev.est_latency_sec}초</td><td><b>${ev.utility_score}</b></td></tr>`
       ).join("");
       document.getElementById("evalTable").innerHTML = `
         <table>
-          <thead><tr><th>티어</th><th>모델</th><th>담당 구역(Zone)</th><th>자격 심사</th><th>품질 승률</th><th>예상 시간</th><th>최종 점수 U(m,q)</th></tr></thead>
+          <thead><tr><th>티어</th><th>제공자</th><th>모델명</th><th>담당 구역(Zone)</th><th>자격 심사</th><th>품질 승률</th><th>예상 시간</th><th>최종 점수 U(m,q)</th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       `;
@@ -756,7 +719,7 @@ async def feedback_banner_demo_ui():
         body: JSON.stringify({request_id: currentReqId, satisfied: satisfied, reason: reason})
       });
       const data = await res.json();
-      document.getElementById("feedbackStatus").innerText = data.action_taken + " -> 이제 다시 [질문 보내기]를 눌러 수식 값의 변화를 확인하세요!";
+      document.getElementById("feedbackStatus").innerText = data.action_taken + " -> 이제 다시 [질문 보내기]를 눌러 변화를 확인하세요!";
     }
   </script>
 </body>
