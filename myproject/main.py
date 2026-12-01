@@ -130,8 +130,25 @@ def cosine_similarity(v1: List[float], v2: List[float]) -> float:
 # 2. RouteLLM 공식 (Eq. 9~12) + Top-K 이웃 기반 승률 및 목표 토큰 수 산출
 # =====================================================================
 async def load_preference_dataset() -> List[dict]:
+    """
+    build_dataset.py로 생성된 증강 데이터셋(d_pref_train.json)이 있으면 이를 우선 로드하고,
+    아직 생성 전이라면 기본 INITIAL_PREFERENCE_SEED(15개)로 초기화합니다.
+    """
     raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
-    if not raw_list:
+
+    # d_pref_train.json 파일이 존재하는데 Redis에 아직 옛날 소량 시드(<=20개)만 들어있다면 자동 교체 로드!
+    if os.path.exists("d_pref_train.json"):
+        with open("d_pref_train.json", "r", encoding="utf-8") as f:
+            file_records = json.load(f)
+        if not raw_list or len(raw_list) < len(file_records):
+            await redis_client.delete("routellm:d_pref_v2")
+            pipe = redis_client.pipeline()
+            for rec in file_records:
+                pipe.rpush("routellm:d_pref_v2", json.dumps(rec, ensure_ascii=False))
+            await pipe.execute()
+            print(f"=== [D_pref 로드 완료] d_pref_train.json에서 총 {len(file_records)}개 증강 데이터 적재 ===")
+            raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
+    elif not raw_list:
         for item in INITIAL_PREFERENCE_SEED:
             vec = await get_query_embedding(item["q"])
             record = {
@@ -142,6 +159,7 @@ async def load_preference_dataset() -> List[dict]:
             }
             await redis_client.rpush("routellm:d_pref_v2", json.dumps(record, ensure_ascii=False))
         raw_list = await redis_client.lrange("routellm:d_pref_v2", 0, -1)
+
     return [json.loads(r) for r in raw_list]
 
 
@@ -323,36 +341,91 @@ async def select_optimal_model_routellm_latency(
     return evaluations[0]["tier_info"], evaluations
 
 
-async def invoke_model_backend(tier_info: dict, messages: List[dict], max_tokens: int) -> tuple[str, int, int]:
+async def invoke_model_backend(
+    tier_info: dict,
+    messages: List[dict],
+    max_tokens: int,
+    p_win_s: float = 0.5,
+) -> tuple[str, int, int, int, str]:
     """
-    provider가 'ollama'(라즈베리파이 로컬)인지 'openai'(클라우드 GPT)인지에 따라
-    알맞은 프로토콜로 호출하여 (답변 텍스트, 입력 토큰 수, 출력 토큰 수)를 반환합니다.
+    provider가 'ollama'(라즈베리파이 로컬)인지 'openai'(클라우드 GPT)인지에 따라 호출하며,
+    GPT-5/6 등 최신 추론 모델의 '내부 사고 토큰(reasoning_tokens) 고갈로 인한 빈 응답'을 원천 방지합니다.
+    반환값: (답변 텍스트, 입력 토큰 수, 출력 토큰 수, 내부 추론 토큰 수, 적용된 reasoning_effort)
     """
     provider = tier_info["provider"]
     base_url = tier_info["base_url"]
     model_name = tier_info["model"]
+    tier_id = tier_info.get("tier_id", "tier_1")
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=90.0) as client:
         if provider == "openai":
             api_key = os.getenv("OPENAI_API_KEY", "").strip()
             if not api_key or api_key.startswith("sk-여기에"):
                 raise RuntimeError("OPENAI_API_KEY가 .env 파일에 설정되지 않았습니다.")
 
-            payload = {
-                "model": model_name,
-                "messages": messages,
-                "max_completion_tokens": max_tokens,
-            }
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
+            is_reasoning_model = model_name.startswith(("gpt-6", "gpt-5", "o1", "o3", "o4"))
+
+            # [핵심 최적화] 난이도(tier)에 따라 내부 사고 강도(reasoning_effort)와 여유 버퍼를 동적 배정!
+            # - 추론 모델은 보이지 않는 reasoning_tokens가 max_completion_tokens를 먼저 소모하므로
+            #   충분한 여유(headroom)를 주지 않으면 텍스트를 1글자도 못 찍고 빈 문자열("")을 반환함!
+            if is_reasoning_model:
+                if tier_id == "tier_2" and p_win_s < 0.65:
+                    effort = "low"
+                    effective_cap = max(max_tokens * 2, 1024)
+                else:
+                    effort = "medium"
+                    effective_cap = max(max_tokens * 3, 2500)
+            else:
+                effort = "none"
+                effective_cap = max_tokens
+
+            async def _call_openai(cap: int, use_effort: Optional[str]):
+                payload = {
+                    "model": model_name,
+                    "messages": messages,
+                    "max_completion_tokens": cap,
+                }
+                if use_effort and use_effort != "none":
+                    payload["reasoning_effort"] = use_effort
+
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=payload,
+                )
+                # 일부 모델이 reasoning_effort 파라미터를 미지원(400)할 경우 제거 후 즉시 재시도
+                if resp.status_code == 400 and "reasoning_effort" in payload:
+                    payload.pop("reasoning_effort", None)
+                    resp = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json=payload,
+                    )
+                resp.raise_for_status()
+                return resp.json()
+
+            data = await _call_openai(effective_cap, effort if is_reasoning_model else None)
+            choice = data["choices"][0]
+            content = (choice["message"].get("content") or "").strip()
+            finish_reason = choice.get("finish_reason", "")
             usage = data.get("usage", {})
-            return content, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+            reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
+
+            # [안전장치: Reasoning Token Starvation 자동 복구]
+            # 내부 사고 토큰이 상한을 다 써버려서 빈 답변("")이 왔다면 상한을 2배로 늘려 1회 자동 재시도!
+            if not content and finish_reason == "length":
+                retry_cap = max(effective_cap * 2, 4096)
+                print(
+                    f"[WARN] {model_name} 추론 토큰 고갈(reasoning_tokens={reasoning_tokens})로 빈 응답 감지 -> "
+                    f"max_completion_tokens={retry_cap}로 자동 재시도"
+                )
+                data = await _call_openai(retry_cap, "low" if tier_id == "tier_2" else "medium")
+                choice = data["choices"][0]
+                content = (choice["message"].get("content") or "").strip()
+                usage = data.get("usage", {})
+                reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
+
+            return content, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0), reasoning_tokens, effort
         else:
             ollama_payload = {
                 "model": model_name,
@@ -363,8 +436,8 @@ async def invoke_model_backend(tier_info: dict, messages: List[dict], max_tokens
             resp = await client.post(f"{base_url}/api/chat", json=ollama_payload)
             resp.raise_for_status()
             data = resp.json()
-            content = data.get("message", {}).get("content", "")
-            return content, data.get("prompt_eval_count", 0), data.get("eval_count", 0)
+            content = (data.get("message", {}).get("content") or "").strip()
+            return content, data.get("prompt_eval_count", 0), data.get("eval_count", 0), 0, "local"
 
 
 @asynccontextmanager
@@ -534,18 +607,20 @@ async def chat_completions(req: ChatRequest):
 
     await redis_client.incrbyfloat(f"queue_tokens:{tier_id}", float(target_tokens))
     fallback_used = False
+    reasoning_tokens = 0
+    applied_effort = "local"
     try:
         infer_start = time.perf_counter()
         try:
-            content, prompt_tokens, completion_tokens = await invoke_model_backend(
-                chosen_tier, outbound_messages, hard_limit_tokens
+            content, prompt_tokens, completion_tokens, reasoning_tokens, applied_effort = await invoke_model_backend(
+                chosen_tier, outbound_messages, hard_limit_tokens, p_win_s=p_win_s
             )
         except Exception as e:
             print(f"[WARN] {chosen_tier['model']} 호출 실패 -> Tier 1 로컬 폴백 실행: {e}")
             fallback_used = True
             chosen_tier = AUTO_TIERS[0]
-            content, prompt_tokens, completion_tokens = await invoke_model_backend(
-                chosen_tier, outbound_messages, hard_limit_tokens
+            content, prompt_tokens, completion_tokens, reasoning_tokens, applied_effort = await invoke_model_backend(
+                chosen_tier, outbound_messages, hard_limit_tokens, p_win_s=p_win_s
             )
         infer_sec = max(time.perf_counter() - infer_start, 0.01)
         infer_ms = round(infer_sec * 1000, 2)
@@ -592,6 +667,8 @@ async def chat_completions(req: ChatRequest):
             "quantified_target_tokens": target_tokens,
             "applied_hard_limit_tokens": hard_limit_tokens,
             "actual_completion_tokens": completion_tokens,
+            "actual_reasoning_tokens": reasoning_tokens,
+            "applied_reasoning_effort": applied_effort,
             "fallback_triggered": fallback_used,
             "candidate_evaluations": [
                 {
@@ -611,7 +688,9 @@ async def chat_completions(req: ChatRequest):
         },
     }
 
-    await redis_client.setex(cache_key, CONFIG["router"]["cache_ttl_seconds"], json.dumps(result, ensure_ascii=False))
+    # 빈 답변("")은 절대 캐시에 저장하지 않음!
+    if content.strip():
+        await redis_client.setex(cache_key, CONFIG["router"]["cache_ttl_seconds"], json.dumps(result, ensure_ascii=False))
     req_log = {
         "prompt": user_prompt,
         "q_vec": q_vec,
@@ -692,6 +771,7 @@ async def feedback_banner_demo_ui():
       document.getElementById("metaBadges").innerHTML = `
         <span class="meta-tag">P(win_strong | q): <b>${m.routellm_p_win_strong}</b></span>
         <span class="meta-tag">선택 티어: <b>${m.routed_tier} [${m.routed_provider}] ${m.routed_model}</b></span>
+        <span class="meta-tag">추론 강도(Effort): <b>${m.applied_reasoning_effort}</b> (내부사고 ${m.actual_reasoning_tokens} tok)</span>
         <span class="meta-tag">실측 속도(TPS): <b>${m.node_measured_tps} tok/s</b></span>
         <span class="meta-tag">목표 토큰: <b>${m.quantified_target_tokens}</b> (실제 ${m.actual_completion_tokens})</span>
         <span class="meta-tag">가장 유사한 D_pref: <b>${m.nearest_d_pref_similarity}</b></span>
